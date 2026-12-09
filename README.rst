@@ -13,7 +13,7 @@ Installation
 ------------
 The Aircon Controller runs on a standard RaspOS Lite image. Before inserting the SD Card in the RPi create an empty file with the name ssh in the boot drive to enable ssh.
 
-Once started up connect to the device and change the hostname to **tv-slider** by replacing **raspberrypi** in the following files:
+Once started up connect to the device and change the hostname to **aircon-controller** by replacing **raspberrypi** in the following files:
 
 - /etc/hosts
 - /etc/hostname
@@ -22,13 +22,8 @@ Having a static IP can be convenient to find the device on the LAN and this can 
 
 clone the repo in the **/home/pi** directory and execute the following commands:
 
-1. Install pigpio::
-
-    sudo apt-get install pigpio
-    sudo systemctl start pigpiod
-    sudo systemctl enable pigpiod
-
-2. Install the required Python packages: ``pip3 install -r scripts/requirements.txt``
+1. Install lgpio (already present on recent Raspberry Pi OS images): ``sudo apt-get install python3-lgpio``. The **pi** user needs to be in the **gpio** group.
+2. Install the required Python packages: ``sudo apt-get install python3-flask python3-paho-mqtt``
 3. Create a symbolic link for the service: ``sudo ln -s /home/pi/aircon-controller/linux/etc/systemd/system/aircon-controller.service /etc/systemd/system/aircon-controller.service``
 
 Configuration
@@ -44,4 +39,4 @@ Start the service with the following command:
 
 ``sudo systemctl start aircon-controller``
 
-Now the device can be access at the following url: `aircon:5000 <http://aircon:5000>`_
+Now the device can be access at the following url: `aircon-controller:5000 <http://aircon-controller:5000>`_

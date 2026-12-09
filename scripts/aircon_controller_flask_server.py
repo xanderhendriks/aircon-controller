@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 
 import json
+import lgpio
 import logging
-import pigpio
 import time
 import threading
 from flask import Flask, render_template
@@ -23,8 +23,13 @@ logger.addHandler(file_handle)
 
 
 app = Flask(__name__)
-pi = pigpio.pi()
-mqtt_client = mqttClient.Client("Python")
+GPIO_CHIP = 0
+GPIO_COMMS_IN = 14
+GPIO_ON_OFF_OUT = 15
+
+gpio_handle = lgpio.gpiochip_open(GPIO_CHIP)
+comms_callback = None
+mqtt_client = mqttClient.Client(mqttClient.CallbackAPIVersion.VERSION2, "Python")
 mqtt_client.connect('192.168.0.253', 1883)
 
 INTER_WORD_TIME = 7000
@@ -166,11 +171,14 @@ def received_data(data):
                                                                              (data & ~(0x0E00 | 0x0003)))
 
 
-def cbf(gpio, level, tick):
+def cbf(chip, gpio, level, timestamp):
     global bit_index
     global last_tick
     global data
     global last_data
+
+    # lgpio timestamps are in nanoseconds; the protocol timings are in microseconds
+    tick = timestamp // 1000
 
     if last_tick != 0:
         timing = tick - last_tick
@@ -200,9 +208,9 @@ def cbf(gpio, level, tick):
 
 
 def toggle_on_off():
-    pi.write(15, 1)
+    lgpio.gpio_write(gpio_handle, GPIO_ON_OFF_OUT, 1)
     time.sleep(0.5)
-    pi.write(15, 0)
+    lgpio.gpio_write(gpio_handle, GPIO_ON_OFF_OUT, 0)
 
 
 def update_sensor_status():
@@ -247,9 +255,14 @@ def timer_30sec_callback():
 
 
 def main():
+    global comms_callback
+
+    # Setup the on/off output
+    lgpio.gpio_claim_output(gpio_handle, GPIO_ON_OFF_OUT, 0)
+
     # Setup aircon controller protocol parser
-    pi.set_pull_up_down(14, pigpio.PUD_UP)
-    pi.callback(14, pigpio.EITHER_EDGE, cbf)
+    lgpio.gpio_claim_alert(gpio_handle, GPIO_COMMS_IN, lgpio.BOTH_EDGES, lgpio.SET_PULL_UP)
+    comms_callback = lgpio.callback(gpio_handle, GPIO_COMMS_IN, lgpio.BOTH_EDGES, cbf)
 
     # Start 30 sec timer
     timer_30sec_callback()
