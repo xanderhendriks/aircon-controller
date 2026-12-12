@@ -73,14 +73,20 @@ RUN_FLASH_TIME = 2.0
 # Bits 0 to 23 drive the three display digits, left to right in bits 0-7, 8-15 and 16-23
 # (bit 18 is zone 1, not a segment). Each digit has its own segment wiring. The middle
 # digit's wiring is fully known; for the outer two only the patterns seen so far are.
-DIGIT1_PATTERNS = {0x00: ' ', 0x9D: '2'}
+DIGIT1_PATTERNS = {0x00: ' ', 0x30: '1', 0x9D: '2'}
 DIGIT2_SEGMENT_BITS = {'a': 0, 'd': 1, 'c': 2, 'e': 4, 'g': 5, 'f': 6, 'b': 7}
 DIGIT2_DECIMAL_POINT_BIT = 3
 DIGIT3_PATTERNS = {0x00: ' ', 0xE9: '5', 0xDB: '0'}
 DIGIT3_MASK = 0xFB
-# While the TIMER button is being used the display shows the timer setting in hours (such as 2.0)
-# instead of the set temperature, in frames with a blank first digit. The decimal point and the
-# TIMER bit flash, so these frames alternate; the value is read from the ones with the decimal point.
+DECIMAL_POINT_BIT = 8 + DIGIT2_DECIMAL_POINT_BIT
+
+# While the TIMER button is being used the display shows the timer setting in hours (0.5 to 24)
+# instead of the set temperature, with the decimal point and the TIMER bit flashing together.
+# A temperature always has its decimal point lit, so a frame without it (or with a blank first
+# digit) is the timer display. For TIMER_DISPLAY_HOLD seconds after one, the display bits and the
+# TIMER bit are read as the timer setting; the rest of the frame still updates the status.
+TIMER_DISPLAY_HOLD = 1.5
+TIMER_DISPLAY_BITS = (0xFFFFFF & ~(1 << ZONE_BITS[1])) | (1 << TIMER_BIT)
 SEVEN_SEGMENT_DIGITS = {'': ' ', 'abcdef': '0', 'bc': '1', 'abdeg': '2', 'abcdg': '3', 'bcfg': '4', 'acdfg': '5',
                         'acdefg': '6', 'cdefg': '6', 'abc': '7', 'abcf': '7', 'abcdefg': '8', 'abcdfg': '9', 'abcfg': '9'}
 
@@ -98,6 +104,7 @@ frame_gaps = []
 previous_frame = None
 last_undecodable = [None]
 last_timer_display = [None]
+timer_display_time = [float('-inf')]
 timer_setting = [None]
 last_data = 0
 last_data_time = None
@@ -250,13 +257,18 @@ def log_unknown_frame(kind, data, length, gaps):
     frame_logger.info('%s frame: %d bits, 0x%X, %s, gaps (us): %s' % (kind, length, data, bits, gap_list))
 
 
-def timer_display_received(data):
-    if not data >> (8 + DIGIT2_DECIMAL_POINT_BIT) & 1:
-        return
+def is_timer_display(data):
+    return data & 0xFF == 0 or not data >> DECIMAL_POINT_BIT & 1
 
-    # Accept the value once the next frame with the decimal point repeats it
-    display = decode_display(data).strip()
-    if display == last_timer_display[0]:
+
+def timer_display_received(data):
+    # The decimal point flashes, so read every frame as if it were lit. Accept the value once two
+    # frames in a row show it and at least one of them is unlit, so that the set temperature shown
+    # just after the timer display (always lit) is not taken for a timer setting.
+    display = decode_display(data | 1 << DECIMAL_POINT_BIT).strip()
+    lit = bool(data >> DECIMAL_POINT_BIT & 1)
+    previous = last_timer_display[0]
+    if previous is not None and previous[0] == display and not (lit and previous[1]):
         try:
             hours = float(display)
         except ValueError:
@@ -264,7 +276,7 @@ def timer_display_received(data):
         if hours is not None and hours != timer_setting[0]:
             timer_setting[0] = hours
             logger.info('Timer setting: %s hours' % display)
-    last_timer_display[0] = display
+    last_timer_display[0] = (display, lit)
 
 
 def frame_received(data, length, gaps, frame_time):
@@ -281,15 +293,20 @@ def frame_received(data, length, gaps, frame_time):
 
     # Some other messages are status length and even repeat, but their display bits do not
     # decode. Display patterns not seen yet end up here too, so they can be added.
-    if '?' in decode_display(data):
-        if data != last_undecodable[0]:
-            log_unknown_frame('Undecodable', data, length, gaps)
-            last_undecodable[0] = data
-        return
+    decodable = '?' not in decode_display(data | 1 << DECIMAL_POINT_BIT)
+    if not decodable and data != last_undecodable[0]:
+        log_unknown_frame('Undecodable', data, length, gaps)
+        last_undecodable[0] = data
 
-    if data & 0xFF == 0:
-        # A blank first digit: the display is showing the timer setting, not a temperature
-        timer_display_received(data)
+    raw_data = data
+    if is_timer_display(data):
+        timer_display_time[0] = frame_time
+    if frame_time - timer_display_time[0] < TIMER_DISPLAY_HOLD:
+        # The display is showing the timer setting: keep the last display and TIMER state
+        if decodable:
+            timer_display_received(data)
+        data = (data & ~TIMER_DISPLAY_BITS) | (last_data & TIMER_DISPLAY_BITS)
+    elif not decodable:
         return
 
     # Accept a frame once the next one repeats it, which drops glitches and one-off messages.
@@ -297,8 +314,8 @@ def frame_received(data, length, gaps, frame_time):
     repeated = previous_frame is not None and not (previous_frame[0] ^ data) & ~(1 << RUN_BIT)
     if not repeated and previous_frame is not None and not previous_frame[3]:
         # The previous frame matched neither the frame before it nor this one
-        log_unknown_frame('One-off', *previous_frame[:3])
-    previous_frame = (data, length, gaps, repeated)
+        log_unknown_frame('One-off', previous_frame[4], *previous_frame[1:3])
+    previous_frame = (data, length, gaps, repeated, raw_data)
     if not repeated:
         return
 
