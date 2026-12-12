@@ -65,6 +65,9 @@ TIMER_BIT = 32
 RUN_BIT = 36
 AUTO_BIT = 38
 COOL_BIT = 39
+# Bits never seen set so far: probably lights such as FILTER or a fault, and bit 26 zone 4 (not
+# enabled here). They are part of the status, so any change to them is logged.
+UNKNOWN_BITS = (26, 33, 34, 35, 37)
 
 # The RUN light flashes, changing every 250 to 750 ms, while the compressor restart delay runs.
 # It counts as flashing while its last two changes were less than this many seconds apart.
@@ -73,7 +76,7 @@ RUN_FLASH_TIME = 2.0
 # Bits 0 to 23 drive the three display digits, left to right in bits 0-7, 8-15 and 16-23
 # (bit 18 is zone 1, not a segment). Each digit has its own segment wiring. The middle
 # digit's wiring is fully known; for the outer two only the patterns seen so far are.
-DIGIT1_PATTERNS = {0x00: ' ', 0x30: '1', 0x9D: '2'}
+DIGIT1_PATTERNS = {0x00: ' ', 0x30: '1', 0x9D: '2', 0xB5: '3'}
 DIGIT2_SEGMENT_BITS = {'a': 0, 'd': 1, 'c': 2, 'e': 4, 'g': 5, 'f': 6, 'b': 7}
 DIGIT2_DECIMAL_POINT_BIT = 3
 DIGIT3_PATTERNS = {0x00: ' ', 0xE9: '5', 0xDB: '0'}
@@ -139,7 +142,7 @@ def control_status():
     status['frame_age'] = None if last_data_time is None else round(time.monotonic() - last_data_time, 1)
     status['aircon_active'] = is_aircon_active()
     status['aircon_mode'] = {'heat': 'heating', 'cool': 'cooling'}.get(aircon_status.get('mode'), 'off')
-    for key in ('auto', 'fan', 'fan_continuous', 'run', 'timer', 'display', 'set_temperature'):
+    for key in ('auto', 'fan', 'fan_continuous', 'run', 'timer', 'display', 'set_temperature', 'unknown_bits'):
         status[key] = aircon_status.get(key)
     status['timer_setting'] = timer_setting[0]
     status['control_active'] = control_active
@@ -241,14 +244,18 @@ def decode_status(data, run_flashing):
             'fan_continuous': bool(data >> FAN_CONTINUOUS_BIT & 1),
             'run': run,
             'timer': bool(data >> TIMER_BIT & 1),
+            'unknown_bits': [bit for bit in UNKNOWN_BITS if data >> bit & 1],
             'zones': [zone for zone, bit in ZONE_BITS.items() if data >> bit & 1]}
 
 
 def format_status(data, status):
-    return 'Raw data: 0x%010X, Display: %s, Mode: %s%s, Fan: %s%s, Run: %s, Timer: %s, Zones: %s' % (
+    text = 'Raw data: 0x%010X, Display: %s, Mode: %s%s, Fan: %s%s, Run: %s, Timer: %s, Zones: %s' % (
         data, status['display'], status['mode'], ' (auto)' if status['auto'] else '', status['fan'],
         ' (continuous)' if status['fan_continuous'] else '', status['run'], 'on' if status['timer'] else 'off',
         ','.join(str(zone) for zone in status['zones']) or 'none')
+    if status['unknown_bits']:
+        text += ', Unknown bits set: %s' % ','.join(str(bit) for bit in status['unknown_bits'])
+    return text
 
 
 def log_unknown_frame(kind, data, length, gaps):
