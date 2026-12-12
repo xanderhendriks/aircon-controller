@@ -102,3 +102,6 @@ venv.bak/
 
 # mypy
 .mypy_cache/
+
+# Aircon controller temperature log
+aircon_temperatures*.csv

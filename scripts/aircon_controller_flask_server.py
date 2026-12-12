@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 
+import csv
 import json
 import lgpio
 import logging
+import os
 import time
 import threading
 from flask import Flask, render_template
@@ -28,6 +30,10 @@ frame_handle = logging.FileHandler('/home/pi/aircon-controller/aircon_unknown_fr
 frame_handle.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
 frame_logger.addHandler(frame_handle)
 frame_logger.propagate = False
+
+# Every 30 s the zone sensor temperatures are written here with the aircon status, to work out
+# the controller's temperature hysteresis
+TEMPERATURE_LOG = '/home/pi/aircon-controller/aircon_temperatures.csv'
 
 
 app = Flask(__name__)
@@ -98,7 +104,10 @@ DELTA_TEMPERATURE = 0.75
 # The on/off output wiring to the aircon is currently disconnected, so never drive it.
 ON_OFF_CONTROL_ENABLED = False
 
-SENSORS = ['outdoor_temperature', 'livingroom_temperature', 'homeoffice_temperature', 'masterbedroom_temperature']
+# Zigbee sensors, read from zigbee2mqtt/<location>/<sensor>. hallway/aircon-controller sits right next to
+# the wall controller.
+SENSORS = ['outdoor_temperature', 'livingroom_temperature', 'homeoffice_temperature', 'masterbedroom_temperature',
+           'hallway_aircon-controller']
 
 last_pulse_tick = 0
 frame_data = 0
@@ -413,11 +422,42 @@ def update_control():
             toggle_on_off()
 
 
-def timer_30sec_callback():
-    update_sensor_status()
-    update_control()
+def log_temperatures():
+    if not aircon_status:
+        # No status frame decoded yet, just after starting up
+        return
 
+    header = ['time', 'mode', 'auto', 'run', 'fan', 'zones', 'set_temperature', 'timer'] + SENSORS
+    if os.path.exists(TEMPERATURE_LOG):
+        with open(TEMPERATURE_LOG, newline='') as file:
+            old_header = next(csv.reader(file), None)
+        if old_header != header:
+            # The columns changed (a sensor was added): keep the old file and start a new one
+            os.rename(TEMPERATURE_LOG, TEMPERATURE_LOG.replace('.csv', time.strftime('-%Y%m%d-%H%M%S.csv')))
+
+    new_file = not os.path.exists(TEMPERATURE_LOG)
+    with open(TEMPERATURE_LOG, 'a', newline='') as file:
+        writer = csv.writer(file)
+        if new_file:
+            writer.writerow(header)
+        writer.writerow([time.strftime('%Y-%m-%d %H:%M:%S'), aircon_status.get('mode'), aircon_status.get('auto'),
+                         aircon_status.get('run'), aircon_status.get('fan'),
+                         ' '.join(str(zone) for zone in aircon_status.get('zones', [])),
+                         aircon_status.get('set_temperature'), aircon_status.get('timer')] +
+                        [sensor_payloads[sensor].get('temperature') for sensor in SENSORS])
+
+
+def timer_30sec_callback():
+    # Schedule the next run first, so that a failure (such as the MQTT broker not answering)
+    # does not stop the updates for good
     threading.Timer(30, timer_30sec_callback).start()
+
+    try:
+        update_sensor_status()
+        log_temperatures()
+        update_control()
+    except Exception as exception:
+        logger.warning('Sensor update failed: %r' % exception)
 
 
 def main():
