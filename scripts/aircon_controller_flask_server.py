@@ -32,19 +32,57 @@ comms_callback = None
 mqtt_client = mqttClient.Client(mqttClient.CallbackAPIVersion.VERSION2, "Python")
 mqtt_client.connect('192.168.0.253', 1883)
 
+# The wall controller (Actron AM24-1) sends a frame about every 250 ms. Bits are encoded in the gap
+# between pulses (microseconds): about 440 us is a 1, about 1400 us is a 0 and anything over
+# INTER_WORD_TIME separates frames.
 INTER_WORD_TIME = 7000
-ONE_TIME = 400
-ZERO_TIME = 1350
+MIN_BIT_TIME = 200
+ONE_ZERO_BOUNDARY = 900
+
+# A status frame is 41 bits, most significant bit first, so bit 40 arrives first and bit 0 last.
+# In AUTO mode the controller sends it one bit short: bit 40, always 0, is missing. Frames of
+# other lengths are other messages and are ignored.
+STATUS_FRAME_LENGTHS = (40, 41)
+
+# Status frame bits for the controller's indicator lights
+ZONE_BITS = {1: 18, 2: 25, 3: 27}
+HEAT_BIT = 24
+FAN_SPEED_BITS = {'low': 28, 'mid': 29, 'high': 30}
+FAN_CONTINUOUS_BIT = 31
+RUN_BIT = 36
+AUTO_BIT = 38
+COOL_BIT = 39
+
+# The RUN light flashes, changing every 250 to 750 ms, while the compressor restart delay runs.
+# It counts as flashing while its last two changes were less than this many seconds apart.
+RUN_FLASH_TIME = 2.0
+
+# Bits 0 to 23 drive the three display digits, left to right in bits 0-7, 8-15 and 16-23
+# (bit 18 is zone 1, not a segment). Each digit has its own segment wiring. The middle
+# digit's wiring is fully known; for the outer two only the patterns seen so far are.
+DIGIT1_PATTERNS = {0x00: ' ', 0x9D: '2'}
+DIGIT2_SEGMENT_BITS = {'a': 0, 'd': 1, 'c': 2, 'e': 4, 'g': 5, 'f': 6, 'b': 7}
+DIGIT2_DECIMAL_POINT_BIT = 3
+DIGIT3_PATTERNS = {0x00: ' ', 0xE9: '5', 0xDB: '0'}
+DIGIT3_MASK = 0xFB
+SEVEN_SEGMENT_DIGITS = {'': ' ', 'abcdef': '0', 'bc': '1', 'abdeg': '2', 'abcdg': '3', 'bcfg': '4', 'acdfg': '5',
+                        'acdefg': '6', 'cdefg': '6', 'abc': '7', 'abcf': '7', 'abcdefg': '8', 'abcdfg': '9', 'abcfg': '9'}
 
 DELTA_TEMPERATURE = 0.75
 
+# The on/off output wiring to the aircon is currently disconnected, so never drive it.
+ON_OFF_CONTROL_ENABLED = False
+
 SENSORS = ['outdoor_temperature', 'livingroom_temperature', 'homeoffice_temperature', 'masterbedroom_temperature']
 
-timing = 0
 last_tick = 0
-data = 0
+frame_data = 0
+frame_length = 0
+previous_frame = None
 last_data = 0
-bit_index = 0
+last_data_time = None
+run_changes = [float('-inf'), float('-inf')]
+aircon_status = {}
 
 sensor_payloads = {}
 control_active = False
@@ -67,18 +105,15 @@ def control_toggle():
 
 @app.route("/control/status")
 def control_status():
-    global last_data
     status = {}
     temperatures = {}
 
-    status['raw'] = bin(last_data)
-    status['aircon_active'] = last_data & (0x01 << 31) == (0x01 << 31)
-    if last_data & (0x01 << 24) == (0x01 << 24):
-        status['aircon_mode'] = 'heating'
-    elif last_data & (0x01 << 39) == (0x01 << 39):
-        status['aircon_mode'] = 'cooling'
-    else:
-        status['aircon_mode'] = 'off'
+    status['raw'] = '0b' + format(last_data, '041b')
+    status['frame_age'] = None if last_data_time is None else round(time.monotonic() - last_data_time, 1)
+    status['aircon_active'] = is_aircon_active()
+    status['aircon_mode'] = {'heat': 'heating', 'cool': 'cooling'}.get(aircon_status.get('mode'), 'off')
+    for key in ('auto', 'fan', 'fan_continuous', 'run', 'display', 'set_temperature'):
+        status[key] = aircon_status.get(key)
     status['control_active'] = control_active
     status['zone1'] = is_zone_active(1)
     status['zone2'] = is_zone_active(2)
@@ -121,9 +156,12 @@ def sense_sensor(location, sensor):
 
 
 def is_zone_active(zone):
-    zones = {1: 18, 2: 25, 3: 27}
+    return bool(last_data >> ZONE_BITS[zone] & 1)
 
-    return last_data & (0x01 << zones[zone]) == (0x01 << zones[zone])
+
+def is_aircon_active():
+    # A flashing RUN light means the unit is on, waiting for the compressor restart delay
+    return aircon_status.get('run', 'off') != 'off'
 
 
 def active_sensor_temperature():
@@ -134,48 +172,89 @@ def active_sensor_temperature():
             return sensor_payloads[zones[zone]]['temperature']
 
 
-def get_area_string(data):
-    if data == 1:
-        area_string = 'Master'
-    elif data == 2:
-        area_string = 'Bedrooms'
-    elif data == 3:
-        area_string = 'Living + Bedrooms'
+def decode_display(data):
+    digit2 = data >> 8 & 0xFF
+    segments = ''.join(sorted(segment for segment, bit in DIGIT2_SEGMENT_BITS.items() if digit2 >> bit & 1))
+
+    display = DIGIT1_PATTERNS.get(data & 0xFF, '?')
+    display += SEVEN_SEGMENT_DIGITS.get(segments, '?')
+    display += '.' if digit2 >> DIGIT2_DECIMAL_POINT_BIT & 1 else ''
+    display += DIGIT3_PATTERNS.get(data >> 16 & DIGIT3_MASK, '?')
+
+    return display
+
+
+def decode_status(data, run_flashing):
+    display = decode_display(data)
+    try:
+        set_temperature = float(display)
+    except ValueError:
+        set_temperature = None
+
+    if data >> HEAT_BIT & 1:
+        mode = 'heat'
+    elif data >> COOL_BIT & 1:
+        mode = 'cool'
     else:
-        area_string = 'Area data invalid %d' % data
+        mode = 'none'
 
-    return area_string
-
-
-def get_fan_string(data):
-    fan_data = (data & 0x07 << 28) >> 28
-
-    if fan_data == 0:
-        fan_string = 'Off'
-    elif fan_data == 1:
-        fan_string = 'Low'
-    elif fan_data == 2:
-        fan_string = 'Medium'
-    elif fan_data == 4:
-        fan_string = 'High'
+    if run_flashing:
+        run = 'flashing'
     else:
-        fan_string = 'Fan data invalid %d' % data
+        run = 'on' if data >> RUN_BIT & 1 else 'off'
 
-    return fan_string
+    fan = [speed for speed, bit in FAN_SPEED_BITS.items() if data >> bit & 1]
+
+    return {'display': display,
+            'set_temperature': set_temperature,
+            'mode': mode,
+            'auto': bool(data >> AUTO_BIT & 1),
+            'fan': fan[0] if len(fan) == 1 else 'off' if not fan else '+'.join(fan),
+            'fan_continuous': bool(data >> FAN_CONTINUOUS_BIT & 1),
+            'run': run,
+            'zones': [zone for zone, bit in ZONE_BITS.items() if data >> bit & 1]}
 
 
-def received_data(data):
-    return 'Raw data: 0x%010X, Area: %s, Fan: %s, Control data: 0x%04X\n' % (data,
-                                                                             get_area_string(data & 0x0003),
-                                                                             get_fan_string((data & 0x0E00) >> 9),
-                                                                             (data & ~(0x0E00 | 0x0003)))
+def format_status(data, status):
+    return 'Raw data: 0x%010X, Display: %s, Mode: %s%s, Fan: %s%s, Run: %s, Zones: %s' % (
+        data, status['display'], status['mode'], ' (auto)' if status['auto'] else '', status['fan'],
+        ' (continuous)' if status['fan_continuous'] else '', status['run'],
+        ','.join(str(zone) for zone in status['zones']) or 'none')
+
+
+def frame_received(data, length, frame_time):
+    """Handle a complete frame; frame_time is in seconds, from the GPIO edge timestamps."""
+    global previous_frame
+    global last_data
+    global last_data_time
+    global aircon_status
+
+    if length not in STATUS_FRAME_LENGTHS:
+        return
+
+    # Accept a frame once the next one repeats it, which drops glitches and one-off messages.
+    # The RUN bit is left out of the comparison because it changes every frame while it flashes.
+    repeated = previous_frame is not None and not (previous_frame ^ data) & ~(1 << RUN_BIT)
+    previous_frame = data
+    if not repeated:
+        return
+
+    if last_data_time is not None and (last_data ^ data) >> RUN_BIT & 1:
+        run_changes[0] = run_changes[1]
+        run_changes[1] = frame_time
+    last_data = data
+    last_data_time = time.monotonic()
+
+    status = decode_status(data, frame_time - run_changes[0] < RUN_FLASH_TIME)
+    if status != aircon_status:
+        logger.info(format_status(data, status))
+        aircon_status = status
 
 
 def cbf(chip, gpio, level, timestamp):
-    global bit_index
     global last_tick
-    global data
-    global last_data
+    global frame_data
+    global frame_length
 
     # lgpio timestamps are in nanoseconds; the protocol timings are in microseconds
     tick = timestamp // 1000
@@ -184,30 +263,26 @@ def cbf(chip, gpio, level, timestamp):
         timing = tick - last_tick
 
         if timing > INTER_WORD_TIME:
-            bit_index = 0
-            data = 0
+            frame_received(frame_data, frame_length, tick / 1e6)
+            frame_data = 0
+            frame_length = 0
         elif level == 0:
             pass
-        elif timing > ONE_TIME and timing < ZERO_TIME:
-            data = (data << 1) + 1
-            bit_index += 1
-        elif timing > ZERO_TIME:
-            data = (data << 1)
-            bit_index += 1
-
-        if bit_index == 41:
-            if last_data != data:
-                logger.info(received_data(data))
-                print(data)
-                last_data = data
-
-        elif bit_index > 41:
-            print('bit_index', bit_index, timing)
+        elif MIN_BIT_TIME < timing < ONE_ZERO_BOUNDARY:
+            frame_data = (frame_data << 1) + 1
+            frame_length += 1
+        elif timing >= ONE_ZERO_BOUNDARY:
+            frame_data = (frame_data << 1)
+            frame_length += 1
 
     last_tick = tick
 
 
 def toggle_on_off():
+    if not ON_OFF_CONTROL_ENABLED:
+        logger.info('On/off toggle requested but on/off control is disabled\n')
+        return
+
     lgpio.gpio_write(gpio_handle, GPIO_ON_OFF_OUT, 1)
     time.sleep(0.5)
     lgpio.gpio_write(gpio_handle, GPIO_ON_OFF_OUT, 0)
@@ -222,9 +297,12 @@ def update_sensor_status():
 
 
 def update_control():
-    aircon_active = last_data & (0x01 << 31) == (0x01 << 31)
-    aircon_heating = False  # last_data & (0x01 << 24) == (0x01 << 24)
+    aircon_active = is_aircon_active()
+    aircon_heating = False  # aircon_status.get('mode') == 'heat'
     mqtt_client.publish('zigbee2mqtt/aircon/current_temperature/get', active_sensor_temperature(), 0, True)
+
+    if not ON_OFF_CONTROL_ENABLED:
+        return
 
     if control_active:
         if aircon_heating:
