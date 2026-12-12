@@ -51,8 +51,9 @@ MIN_BIT_TIME = 200
 ONE_ZERO_BOUNDARY = 900
 
 # A status frame is 41 bits, most significant bit first, so bit 40 arrives first and bit 0 last.
-# In AUTO mode the controller sends it one bit short: bit 40, always 0, is missing. Frames of
-# other lengths are other messages and are ignored.
+# Bit 40 is not data: it is a long gap of about 2900 us at the start of the frame, which decodes
+# as 0. The controller leaves that gap out of some frames (in AUTO, and while the TIMER light is
+# on), making them 40 bits with the other bits unchanged. Frames of other lengths are ignored.
 STATUS_FRAME_LENGTHS = (40, 41)
 
 # Status frame bits for the controller's indicator lights
@@ -60,6 +61,7 @@ ZONE_BITS = {1: 18, 2: 25, 3: 27}
 HEAT_BIT = 24
 FAN_SPEED_BITS = {'low': 28, 'mid': 29, 'high': 30}
 FAN_CONTINUOUS_BIT = 31
+TIMER_BIT = 32
 RUN_BIT = 36
 AUTO_BIT = 38
 COOL_BIT = 39
@@ -76,6 +78,9 @@ DIGIT2_SEGMENT_BITS = {'a': 0, 'd': 1, 'c': 2, 'e': 4, 'g': 5, 'f': 6, 'b': 7}
 DIGIT2_DECIMAL_POINT_BIT = 3
 DIGIT3_PATTERNS = {0x00: ' ', 0xE9: '5', 0xDB: '0'}
 DIGIT3_MASK = 0xFB
+# While the TIMER button is being used the display shows the timer setting in hours (such as 2.0)
+# instead of the set temperature, in frames with a blank first digit. The decimal point and the
+# TIMER bit flash, so these frames alternate; the value is read from the ones with the decimal point.
 SEVEN_SEGMENT_DIGITS = {'': ' ', 'abcdef': '0', 'bc': '1', 'abdeg': '2', 'abcdg': '3', 'bcfg': '4', 'acdfg': '5',
                         'acdefg': '6', 'cdefg': '6', 'abc': '7', 'abcf': '7', 'abcdefg': '8', 'abcdfg': '9', 'abcfg': '9'}
 
@@ -92,6 +97,8 @@ frame_length = 0
 frame_gaps = []
 previous_frame = None
 last_undecodable = [None]
+last_timer_display = [None]
+timer_setting = [None]
 last_data = 0
 last_data_time = None
 run_changes = [float('-inf'), float('-inf')]
@@ -125,8 +132,9 @@ def control_status():
     status['frame_age'] = None if last_data_time is None else round(time.monotonic() - last_data_time, 1)
     status['aircon_active'] = is_aircon_active()
     status['aircon_mode'] = {'heat': 'heating', 'cool': 'cooling'}.get(aircon_status.get('mode'), 'off')
-    for key in ('auto', 'fan', 'fan_continuous', 'run', 'display', 'set_temperature'):
+    for key in ('auto', 'fan', 'fan_continuous', 'run', 'timer', 'display', 'set_temperature'):
         status[key] = aircon_status.get(key)
+    status['timer_setting'] = timer_setting[0]
     status['control_active'] = control_active
     status['zone1'] = is_zone_active(1)
     status['zone2'] = is_zone_active(2)
@@ -225,13 +233,14 @@ def decode_status(data, run_flashing):
             'fan': fan[0] if len(fan) == 1 else 'off' if not fan else '+'.join(fan),
             'fan_continuous': bool(data >> FAN_CONTINUOUS_BIT & 1),
             'run': run,
+            'timer': bool(data >> TIMER_BIT & 1),
             'zones': [zone for zone, bit in ZONE_BITS.items() if data >> bit & 1]}
 
 
 def format_status(data, status):
-    return 'Raw data: 0x%010X, Display: %s, Mode: %s%s, Fan: %s%s, Run: %s, Zones: %s' % (
+    return 'Raw data: 0x%010X, Display: %s, Mode: %s%s, Fan: %s%s, Run: %s, Timer: %s, Zones: %s' % (
         data, status['display'], status['mode'], ' (auto)' if status['auto'] else '', status['fan'],
-        ' (continuous)' if status['fan_continuous'] else '', status['run'],
+        ' (continuous)' if status['fan_continuous'] else '', status['run'], 'on' if status['timer'] else 'off',
         ','.join(str(zone) for zone in status['zones']) or 'none')
 
 
@@ -239,6 +248,23 @@ def log_unknown_frame(kind, data, length, gaps):
     bits = format(data, '0%db' % length) if length else ''
     gap_list = ' '.join(str(gap) for gap in gaps)
     frame_logger.info('%s frame: %d bits, 0x%X, %s, gaps (us): %s' % (kind, length, data, bits, gap_list))
+
+
+def timer_display_received(data):
+    if not data >> (8 + DIGIT2_DECIMAL_POINT_BIT) & 1:
+        return
+
+    # Accept the value once the next frame with the decimal point repeats it
+    display = decode_display(data).strip()
+    if display == last_timer_display[0]:
+        try:
+            hours = float(display)
+        except ValueError:
+            hours = None
+        if hours is not None and hours != timer_setting[0]:
+            timer_setting[0] = hours
+            logger.info('Timer setting: %s hours' % display)
+    last_timer_display[0] = display
 
 
 def frame_received(data, length, gaps, frame_time):
@@ -259,6 +285,11 @@ def frame_received(data, length, gaps, frame_time):
         if data != last_undecodable[0]:
             log_unknown_frame('Undecodable', data, length, gaps)
             last_undecodable[0] = data
+        return
+
+    if data & 0xFF == 0:
+        # A blank first digit: the display is showing the timer setting, not a temperature
+        timer_display_received(data)
         return
 
     # Accept a frame once the next one repeats it, which drops glitches and one-off messages.
