@@ -21,6 +21,14 @@ file_handle.setFormatter(formatter)
 # add the handlers to the logger
 logger.addHandler(file_handle)
 
+# Frames that do not fit the status frame format go to a separate log for analysis
+frame_logger = logging.getLogger('aircon_unknown_frames')
+frame_logger.setLevel(logging.DEBUG)
+frame_handle = logging.FileHandler('/home/pi/aircon-controller/aircon_unknown_frames.log')
+frame_handle.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
+frame_logger.addHandler(frame_handle)
+frame_logger.propagate = False
+
 
 app = Flask(__name__)
 GPIO_CHIP = 0
@@ -32,9 +40,12 @@ comms_callback = None
 mqtt_client = mqttClient.Client(mqttClient.CallbackAPIVersion.VERSION2, "Python")
 mqtt_client.connect('192.168.0.253', 1883)
 
-# The wall controller (Actron AM24-1) sends a frame about every 250 ms. Bits are encoded in the gap
-# between pulses (microseconds): about 440 us is a 1, about 1400 us is a 0 and anything over
-# INTER_WORD_TIME separates frames.
+# The wall controller (Actron AM24-1) sends a frame about every 250 ms. Each bit is a pulse of about
+# 35 us, and the bit value is encoded in the time from one pulse start to the next (microseconds):
+# about 475 us is a 1, about 1440 us is a 0 and anything over INTER_WORD_TIME separates frames.
+# The pulses are so short that the edge events often report the wrong level (both edges of a pulse
+# come through as falling), so the decoder ignores the level and uses only the edge timestamps:
+# edges less than MIN_BIT_TIME after a pulse start belong to that same pulse.
 INTER_WORD_TIME = 7000
 MIN_BIT_TIME = 200
 ONE_ZERO_BOUNDARY = 900
@@ -75,10 +86,12 @@ ON_OFF_CONTROL_ENABLED = False
 
 SENSORS = ['outdoor_temperature', 'livingroom_temperature', 'homeoffice_temperature', 'masterbedroom_temperature']
 
-last_tick = 0
+last_pulse_tick = 0
 frame_data = 0
 frame_length = 0
+frame_gaps = []
 previous_frame = None
+last_undecodable = [None]
 last_data = 0
 last_data_time = None
 run_changes = [float('-inf'), float('-inf')]
@@ -222,20 +235,39 @@ def format_status(data, status):
         ','.join(str(zone) for zone in status['zones']) or 'none')
 
 
-def frame_received(data, length, frame_time):
-    """Handle a complete frame; frame_time is in seconds, from the GPIO edge timestamps."""
+def log_unknown_frame(kind, data, length, gaps):
+    bits = format(data, '0%db' % length) if length else ''
+    gap_list = ' '.join(str(gap) for gap in gaps)
+    frame_logger.info('%s frame: %d bits, 0x%X, %s, gaps (us): %s' % (kind, length, data, bits, gap_list))
+
+
+def frame_received(data, length, gaps, frame_time):
+    """Handle a complete frame; gaps are its raw gaps between pulses (us), frame_time is in
+    seconds, from the GPIO edge timestamps."""
     global previous_frame
     global last_data
     global last_data_time
     global aircon_status
 
     if length not in STATUS_FRAME_LENGTHS:
+        log_unknown_frame('Odd-length', data, length, gaps)
+        return
+
+    # Some other messages are status length and even repeat, but their display bits do not
+    # decode. Display patterns not seen yet end up here too, so they can be added.
+    if '?' in decode_display(data):
+        if data != last_undecodable[0]:
+            log_unknown_frame('Undecodable', data, length, gaps)
+            last_undecodable[0] = data
         return
 
     # Accept a frame once the next one repeats it, which drops glitches and one-off messages.
     # The RUN bit is left out of the comparison because it changes every frame while it flashes.
-    repeated = previous_frame is not None and not (previous_frame ^ data) & ~(1 << RUN_BIT)
-    previous_frame = data
+    repeated = previous_frame is not None and not (previous_frame[0] ^ data) & ~(1 << RUN_BIT)
+    if not repeated and previous_frame is not None and not previous_frame[3]:
+        # The previous frame matched neither the frame before it nor this one
+        log_unknown_frame('One-off', *previous_frame[:3])
+    previous_frame = (data, length, gaps, repeated)
     if not repeated:
         return
 
@@ -252,30 +284,31 @@ def frame_received(data, length, frame_time):
 
 
 def cbf(chip, gpio, level, timestamp):
-    global last_tick
+    global last_pulse_tick
     global frame_data
     global frame_length
+    global frame_gaps
 
     # lgpio timestamps are in nanoseconds; the protocol timings are in microseconds
     tick = timestamp // 1000
+    timing = tick - last_pulse_tick
 
-    if last_tick != 0:
-        timing = tick - last_tick
+    if last_pulse_tick != 0 and timing < MIN_BIT_TIME:
+        # Another edge of the pulse that started at last_pulse_tick
+        return
 
-        if timing > INTER_WORD_TIME:
-            frame_received(frame_data, frame_length, tick / 1e6)
-            frame_data = 0
-            frame_length = 0
-        elif level == 0:
-            pass
-        elif MIN_BIT_TIME < timing < ONE_ZERO_BOUNDARY:
-            frame_data = (frame_data << 1) + 1
-            frame_length += 1
-        elif timing >= ONE_ZERO_BOUNDARY:
-            frame_data = (frame_data << 1)
-            frame_length += 1
+    if last_pulse_tick == 0 or timing > INTER_WORD_TIME:
+        if last_pulse_tick != 0:
+            frame_received(frame_data, frame_length, frame_gaps, tick / 1e6)
+        frame_data = 0
+        frame_length = 0
+        frame_gaps = []
+    else:
+        frame_gaps.append(timing)
+        frame_data = (frame_data << 1) + (1 if timing < ONE_ZERO_BOUNDARY else 0)
+        frame_length += 1
 
-    last_tick = tick
+    last_pulse_tick = tick
 
 
 def toggle_on_off():
